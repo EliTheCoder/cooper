@@ -704,16 +704,30 @@ class TestFullPlannerE2e(OpenpilotTestCase):
     return None
 
   def test_hard_stop_request_alerts(self):
-    from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import (
-      DECEL_AUTHORITY_MARGIN_NO_LEAD, DECEL_WARN_FRAMES_NO_LEAD)
-    p = self.make_planner()
-    a = float(p.cruise_button_mpc.p.a_min_at(30.0)) - DECEL_AUTHORITY_MARGIN_NO_LEAD - 0.5
-    assert self._frames_to_alert(p, a) == DECEL_WARN_FRAMES_NO_LEAD
+    from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import DECEL_WARN_FRAMES_NO_LEAD
+    for v in (12.0, 20.0, 30.0):
+      p = self.make_planner()
+      assert self._frames_to_alert(p, -2.0, v=v) == DECEL_WARN_FRAMES_NO_LEAD, v
+
+  def test_curve_margin_still_applies_to_curves(self):
+    """The tighter e2e margin must not leak into the curve check."""
+    from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import DECEL_AUTHORITY_MARGIN_E2E
+    p = self.make_planner(e2e=False)
+    cfg = p.cruise_button_mpc.cfg
+    v = 30.0
+    n = 15
+    excess = DECEL_AUTHORITY_MARGIN_E2E + 0.2   # past the e2e margin, short of the curve one
+    v_curve = v + (float(p.cruise_button_mpc.p.a_min_at(v)) - excess) * n * cfg.dt
+    for _ in range(60):
+      p.events_sp.clear()
+      p.update_decel_authority(True, v, 0.0, -1, np.full(cfg.n_steps, v), cfg, False, v_curve, None)
+      assert not TestDecelWarningNeedsALead._raised(p)
 
   def test_ordinary_slowdown_stays_quiet(self):
     """The model asks for ~-0.7 m/s^2 at every junction; that alone must not chime."""
-    p = self.make_planner()
-    assert self._frames_to_alert(p, -0.7) is None
+    for v in (12.0, 20.0, 30.0):
+      p = self.make_planner()
+      assert self._frames_to_alert(p, -0.7, v=v) is None, v
 
 
 class _Cfg:

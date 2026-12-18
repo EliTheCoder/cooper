@@ -56,6 +56,11 @@ LEAD_CLOSING_MIN_SPEED = 0.5    # m/s (~1.1 mph) of closing speed
 # like a huge braking demand, but reaching the new speed gradually costs nothing.
 DECEL_AUTHORITY_MARGIN_NO_LEAD = 1.5   # m/s^2 beyond coast authority
 DECEL_WARN_FRAMES_NO_LEAD = 20         # 1.0s at the 20Hz model rate
+# Full planner mode, no lead: the e2e request is a smooth acceleration, not a
+# stepped target, so it needs less margin than the curve target. The model asks
+# for ~-0.7 m/s^2 at an ordinary junction; at this margin that stays quiet and a
+# real stop request (-1.2 m/s^2 and beyond, sustained for 1s) chimes.
+DECEL_AUTHORITY_MARGIN_E2E = 0.8       # m/s^2 beyond coast authority
 
 
 def lead_is_closing(lead) -> bool:
@@ -381,34 +386,37 @@ class LongitudinalPlannerSP:
     # Without a closing lead, falling short of the full target costs nothing:
     # lowering the set speed or holding a steady gap only means arriving at the
     # new speed gradually. A curve taken too fast is the exception, so only the
-    # curve target is checked, and only for a gross shortfall.
+    # curve target is checked, and only for a gross shortfall. In full planner
+    # mode the e2e request is checked too: it is the planner asking to brake.
+    checks = []
     if lead_closing:
-      target, margin, frames = v_des, DECEL_AUTHORITY_MARGIN, DECEL_WARN_FRAMES
-    elif (v_curve is not None or v_demand is not None) and v_des is not None:
-      target = np.full(len(v_des), np.inf if v_curve is None else v_curve)
-      if v_demand is not None:
-        n = min(len(target), len(v_demand))
-        target = np.minimum(target[:n], v_demand[:n])
-      margin, frames = DECEL_AUTHORITY_MARGIN_NO_LEAD, DECEL_WARN_FRAMES_NO_LEAD
+      checks.append((v_des, DECEL_AUTHORITY_MARGIN))
+      frames = DECEL_WARN_FRAMES
     else:
+      if v_curve is not None and v_des is not None:
+        checks.append((np.full(len(v_des), v_curve), DECEL_AUTHORITY_MARGIN_NO_LEAD))
+      if v_demand is not None:
+        checks.append((v_demand, DECEL_AUTHORITY_MARGIN_E2E))
+      frames = DECEL_WARN_FRAMES_NO_LEAD
+
+    if not checks or not ready or v_ego < DECEL_WARN_MIN_SPEED:
       self._decel_short_frames = 0
       return
 
-    if not ready or v_ego < DECEL_WARN_MIN_SPEED or target is None or len(target) < 2:
-      self._decel_short_frames = 0
-      return
-
-    # Deceleration implied by the target we are chasing, over the near horizon.
-    n = max(2, int(round(DECEL_WARN_HORIZON / cfg.dt)))
-    n = min(n, len(target))
-    required = (float(target[n - 1]) - v_ego) / (n * cfg.dt)
     available = float(self.cruise_button_mpc.p.a_min_at(v_ego))
-
-    beyond_authority = required < available - margin
     doing_our_best = action <= 0
-    falling_short = a_ego > required + DECEL_AUTHORITY_MARGIN
 
-    if beyond_authority and doing_our_best and falling_short:
+    def short_of(target, margin) -> bool:
+      if target is None or len(target) < 2:
+        return False
+      # Deceleration implied by the target over the near horizon.
+      n = min(max(2, int(round(DECEL_WARN_HORIZON / cfg.dt))), len(target))
+      required = (float(target[n - 1]) - v_ego) / (n * cfg.dt)
+      beyond_authority = required < available - margin
+      falling_short = a_ego > required + DECEL_AUTHORITY_MARGIN
+      return beyond_authority and falling_short
+
+    if doing_our_best and any(short_of(t, m) for t, m in checks):
       self._decel_short_frames += 1
     else:
       self._decel_short_frames = 0
