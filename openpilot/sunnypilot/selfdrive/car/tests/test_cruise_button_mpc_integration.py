@@ -423,7 +423,8 @@ class TestPlannerSurface(OpenpilotTestCase):
     import inspect
     from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
     for name in ("update", "update_targets", "publish_longitudinal_plan_sp",
-                 "update_cruise_button", "apply_e2e_coast", "update_decel_authority"):
+                 "update_cruise_button", "apply_e2e_coast", "apply_full_planner_e2e",
+                 "update_decel_authority"):
       assert callable(getattr(LongitudinalPlannerSP, name, None)), f"missing {name}()"
       assert inspect.isfunction(getattr(LongitudinalPlannerSP, name))
 
@@ -618,3 +619,104 @@ class TestDecelWarningForCurvesWithoutALead(OpenpilotTestCase):
     assert self.p.curve_target() == 20.0
     self.p.scc = SimpleNamespace(vision=ctl(20.0), map=ctl(15.0))
     assert self.p.curve_target() == 15.0
+
+
+class TestFullPlannerE2e(OpenpilotTestCase):
+  """
+  CruiseButtonFullPlanner: the buttons follow upstream's whole e2e candidate
+  (model accel + curve slowdown + boost) the way the gas and brake would, with no
+  bound below the ACC target. Only coast authority clamps it.
+  """
+
+  def make_planner(self, e2e=True, a_req=0.0):
+    from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
+    from openpilot.sunnypilot.selfdrive.car.cruise_button_control.controller import CruiseButtonController
+    from openpilot.sunnypilot.selfdrive.car.cruise_button_control.mpc import MpcConfig
+    from openpilot.sunnypilot.selfdrive.car.cruise_button_control.plant import PlantParams
+    from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
+
+    p = object.__new__(LongitudinalPlannerSP)
+    p.events_sp = EventsSP()
+    p.cruise_button_mpc = CruiseButtonController(PlantParams(), MpcConfig())
+    p._decel_short_frames = 0
+    p.cruise_button_full_planner = True
+    p.e2e_coast_enabled = e2e
+    p.e2e_coast_active = False
+    p.output_a_target_e2e = a_req
+    return p
+
+  def _apply(self, p, v_ego=20.0, v_target=20.0):
+    cfg = p.cruise_button_mpc.cfg
+    return p.apply_full_planner_e2e(np.full(cfg.n_steps, v_target), v_ego, cfg)
+
+  def test_standard_mode_is_a_passthrough(self):
+    p = self.make_planner(e2e=False, a_req=-2.0)
+    out, demand = self._apply(p)
+    assert np.allclose(out, 20.0)
+    assert demand is None
+
+  def test_slowdown_is_clamped_to_coast_authority(self):
+    p = self.make_planner(a_req=-2.0)
+    out, _ = self._apply(p)
+    a_min = float(p.cruise_button_mpc.p.a_min_at(20.0))
+    t = np.arange(len(out)) * p.cruise_button_mpc.cfg.dt
+    assert np.allclose(out, 20.0 + a_min * t)
+    assert p.e2e_coast_active
+
+  def test_no_bound_below_the_acc_target(self):
+    """The coast mode stops 5mph under the ACC target; this one must not."""
+    from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import E2E_COAST_MAX_DROP
+    p = self.make_planner(a_req=-2.0)
+    cfg = p.cruise_button_mpc.cfg
+    # long enough that coasting alone falls past the old bound
+    cfg_t = np.arange(400) * cfg.dt
+    v_des = np.full(400, 20.0)
+    a_min = float(p.cruise_button_mpc.p.a_min_at(20.0))
+    out = np.minimum(v_des, np.maximum(20.0 + a_min * cfg_t, 0.0))
+    assert out[-1] < 20.0 - E2E_COAST_MAX_DROP   # sanity: the scenario reaches past it
+    got, _ = p.apply_full_planner_e2e(v_des, 20.0, _Cfg(cfg.dt, 400))
+    assert np.allclose(got, out)
+
+  def test_positive_request_limits_acceleration(self):
+    """Autospeed: a gentle e2e request caps a harder one from the MPC."""
+    p = self.make_planner(a_req=0.2)
+    cfg = p.cruise_button_mpc.cfg
+    t = np.arange(cfg.n_steps) * cfg.dt
+    v_mpc = 20.0 + 1.0 * t
+    out, _ = p.apply_full_planner_e2e(v_mpc, 20.0, cfg)
+    assert np.allclose(out, 20.0 + 0.2 * t)
+
+  def test_demand_is_unclamped(self):
+    p = self.make_planner(a_req=-2.0)
+    _, demand = self._apply(p)
+    t = np.arange(len(demand)) * p.cruise_button_mpc.cfg.dt
+    assert np.allclose(demand, np.maximum(20.0 - 2.0 * t, 0.0))
+
+  def _frames_to_alert(self, p, a_req, v=30.0, max_frames=60):
+    cfg = p.cruise_button_mpc.cfg
+    p.output_a_target_e2e = a_req
+    for i in range(1, max_frames + 1):
+      p.events_sp.clear()
+      v_des, demand = p.apply_full_planner_e2e(np.full(cfg.n_steps, v), v, cfg)
+      p.update_decel_authority(True, v, 0.0, -1, v_des, cfg, False, None, demand)
+      if TestDecelWarningNeedsALead._raised(p):
+        return i
+    return None
+
+  def test_hard_stop_request_alerts(self):
+    from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import (
+      DECEL_AUTHORITY_MARGIN_NO_LEAD, DECEL_WARN_FRAMES_NO_LEAD)
+    p = self.make_planner()
+    a = float(p.cruise_button_mpc.p.a_min_at(30.0)) - DECEL_AUTHORITY_MARGIN_NO_LEAD - 0.5
+    assert self._frames_to_alert(p, a) == DECEL_WARN_FRAMES_NO_LEAD
+
+  def test_ordinary_slowdown_stays_quiet(self):
+    """The model asks for ~-0.7 m/s^2 at every junction; that alone must not chime."""
+    p = self.make_planner()
+    assert self._frames_to_alert(p, -0.7) is None
+
+
+class _Cfg:
+  def __init__(self, dt, n_steps):
+    self.dt = dt
+    self.n_steps = n_steps

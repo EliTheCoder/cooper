@@ -88,6 +88,16 @@ E2E_COAST_MIN_SPEED = 8.0                 # m/s, below this the buttons are near
 # switch made by hand, and keeps the file read off most planner ticks.
 E2E_PARAM_REFRESH_FRAMES = int(1.0 / DT_MDL)
 
+# Full planner mode (CruiseButtonFullPlanner): the buttons stand in for gas and
+# brake, so they follow what openpilot longitudinal would command -- the MPC with
+# the model's leads, plus the e2e candidate, which upstream builds from the model's
+# requested acceleration, the curve slowdown offset and the personality boost.
+# There is no bound on how far below the ACC target it may pull: a request to
+# stop walks the setpoint down to its floor, and the decel alert is the cue to
+# brake. The request is still clamped to what coasting can do, because a target
+# the plant cannot reach only drives the setpoint further down than the car will
+# actually be, and then it has to climb back up once the request ends.
+
 
 class NoCurveSpeed:
   def reset(self):
@@ -127,6 +137,8 @@ class LongitudinalPlannerSP:
     self._cb_t = 0.0
     self._decel_short_frames = 0
     self._params = Params()
+    self.cruise_button_full_planner = self.cruise_button_mpc is not None and self._params.get_bool("CruiseButtonFullPlanner")
+    self.output_a_target_e2e = 0.0
     self.e2e_coast_enabled = self._params.get_bool("CruiseButtonE2eCoast")
     self._e2e_param_frame = 0
     self.e2e_coast_active = False
@@ -172,7 +184,7 @@ class LongitudinalPlannerSP:
 
   def _update_curve_speed(self) -> None:
     # with Smart Cruise Control vision on, curve slowdown is its job, not upstream's e2e curve offset
-    scc_curves = self.scc.vision.enabled and self.openpilot_longitudinal
+    scc_curves = self.scc.vision.enabled and (self.openpilot_longitudinal or self.cruise_button_full_planner)
     if scc_curves != isinstance(self.curve_speed, NoCurveSpeed):
       self.curve_speed = NoCurveSpeed() if scc_curves else CurveSpeed(self.dt)
 
@@ -219,9 +231,14 @@ class LongitudinalPlannerSP:
     if sp_target > 1.0:
       v_des = np.minimum(v_des, sp_target)
 
-    # Anticipatory coasting from the e2e model, clamped to coast authority and
-    # bounded relative to the ACC target.
-    v_des = self.apply_e2e_coast(sm, v_des, float(cs.vEgo), cfg)
+    # The e2e model's request. In full planner mode it is upstream's whole e2e
+    # candidate with no bound below the ACC target; otherwise the anticipatory
+    # coast, bounded relative to the ACC target. Both are clamped to coast authority.
+    v_demand = None
+    if getattr(self, 'cruise_button_full_planner', False):
+      v_des, v_demand = self.apply_full_planner_e2e(v_des, float(cs.vEgo), cfg)
+    else:
+      v_des = self.apply_e2e_coast(sm, v_des, float(cs.vEgo), cfg)
 
     # Track the speedometer bias live. The setpoint is in cluster units and the car
     # regulates it against its own speedometer (measured: it holds to within
@@ -263,7 +280,7 @@ class LongitudinalPlannerSP:
     except Exception:
       lead_closing = False
     self.update_decel_authority(ready, float(cs.vEgo), float(cs.aEgo), st.action,
-                                v_des, cfg, lead_closing, self.curve_target())
+                                v_des, cfg, lead_closing, self.curve_target(), v_demand)
 
   def curve_target(self) -> float | None:
     """The lowest active curve slowdown target (vision or map), or None."""
@@ -309,9 +326,34 @@ class LongitudinalPlannerSP:
     self.e2e_coast_active = bool(out[-1] < v_des[-1] - 0.05)
     return out
 
+  def apply_full_planner_e2e(self, v_des: np.ndarray, v_ego: float, cfg) -> tuple[np.ndarray, np.ndarray | None]:
+    """
+    Fold upstream's e2e longitudinal candidate into the button target, as
+    openpilot longitudinal would: the slower of the e2e request and the rest of
+    the plan wins.
+
+    Returns the clamped target the buttons chase, and the unclamped speed the
+    request implies (for the decel alert), or None when e2e is off.
+    """
+    a_req = float(getattr(self, 'output_a_target_e2e', 0.0))
+    if not getattr(self, 'e2e_coast_enabled', False) or not np.isfinite(a_req):
+      self.e2e_coast_active = False
+      return v_des, None
+
+    p = self.cruise_button_mpc.p
+    a_plant = float(np.clip(a_req, p.a_min_at(v_ego), p.a_max_at(v_ego)))
+
+    t = np.arange(cfg.n_steps) * cfg.dt
+    v_e2e = np.maximum(v_ego + a_plant * t, 0.0)
+    v_demand = np.maximum(v_ego + a_req * t, 0.0)
+
+    out = np.minimum(v_des, v_e2e)
+    self.e2e_coast_active = bool(out[-1] < v_des[-1] - 0.05)
+    return out, v_demand
+
   def update_decel_authority(self, ready: bool, v_ego: float, a_ego: float, action: int,
                              v_des: np.ndarray, cfg, lead_closing: bool,
-                             v_curve: float | None = None) -> None:
+                             v_curve: float | None = None, v_demand: np.ndarray | None = None) -> None:
     """
     Warn when the buttons cannot slow the car as fast as the target they are
     chasing demands.
@@ -326,9 +368,10 @@ class LongitudinalPlannerSP:
     Two cases:
       * closing on a lead: checked against the full target with a small margin,
         since falling short means the gap keeps shrinking.
-      * otherwise: checked only against the curve slowdown target (v_curve),
-        with a much larger margin and a longer persistence. A steady or opening
-        gap, a lowered set speed, or a speed limit drop never raises it.
+      * otherwise: checked only against the curve slowdown target (v_curve) and,
+        in full planner mode, the unclamped e2e request (v_demand), with a much
+        larger margin and a longer persistence. A steady or opening gap, a
+        lowered set speed, or a speed limit drop never raises it.
 
     In both cases it requires all of:
       * the target demands more deceleration than coasting can provide,
@@ -341,8 +384,11 @@ class LongitudinalPlannerSP:
     # curve target is checked, and only for a gross shortfall.
     if lead_closing:
       target, margin, frames = v_des, DECEL_AUTHORITY_MARGIN, DECEL_WARN_FRAMES
-    elif v_curve is not None and v_des is not None:
-      target = np.full(len(v_des), v_curve)
+    elif (v_curve is not None or v_demand is not None) and v_des is not None:
+      target = np.full(len(v_des), np.inf if v_curve is None else v_curve)
+      if v_demand is not None:
+        n = min(len(target), len(v_demand))
+        target = np.minimum(target[:n], v_demand[:n])
       margin, frames = DECEL_AUTHORITY_MARGIN_NO_LEAD, DECEL_WARN_FRAMES_NO_LEAD
     else:
       self._decel_short_frames = 0
